@@ -78,6 +78,21 @@ $V eval 'document.querySelector("#main").dataset.view'
 $V api POST api/file '{"url":"'$B'/file/small.bin","filename":"small.bin"}'   # what the Chrome extension sends
 ```
 
+Put commands that follow each other in one `steps` call. Each separate command starts Node again, which takes about 0.2 s, and a step takes a few milliseconds:
+
+```bash
+$V steps <<X
+# one command per line, without $V. Quotes work as in Bash, and B is filled in by the shell.
+type '#url' "$B/file/small.bin"
+key Enter
+wait 'downy.state().then(r => r.data.downloads.some(d => d.status === "done"))'
+shot done
+files --save done
+X
+```
+
+It stops at the first step that fails, names its line and exits 1. It checks every line before it runs the first one. `launch`, `restart`, `doctor` and `cleanup` run on their own. Use a separate command when you need its output for the next one, such as a download's id.
+
 `wait` polls a JavaScript expression in the page until it is truthy (default 30 s) and prints its value. Use it after every action instead of sleeping. `eval` and `wait` are for reading state only. Do not call `downy.pause(...)` or other `window.downy` methods to cause a change: that skips the button a user clicks. Cleanup is the one exception, and it only closes the window.
 
 Write API paths as `api/file`, without the leading slash. Git Bash rewrites an argument like `/api/file` into `C:/Program Files/Git/api/file`; the helper undoes that, but the short form avoids it. `serverlog` takes a file name such as `slow.bin` for the same reason.

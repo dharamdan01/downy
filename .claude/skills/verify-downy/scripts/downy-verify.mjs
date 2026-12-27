@@ -17,6 +17,7 @@
 //   node downy-verify.mjs files [--save name]  files in downloads/ with sha256, checked against served.json
 //   node downy-verify.mjs api <GET|POST> api/<name> [json]   call the local API like the Chrome extension does
 //   node downy-verify.mjs serverlog [file-name]   requests the file server got, one per line
+//   node downy-verify.mjs steps [file]         run many of these commands in one go, one per line, from a file or stdin
 //   node downy-verify.mjs restart              quit Downy and start it again on the same data folder and ports
 //   node downy-verify.mjs cleanup              quit Downy and the file server, delete data/ and downloads/
 //
@@ -39,8 +40,8 @@ const APP = path.join(REPO, "app");
 const VERIFY = path.join(REPO, ".verify");
 const CURRENT = path.join(VERIFY, "current");
 
-const argv = process.argv.slice(2);
-const cmd = argv[0];
+let argv = process.argv.slice(2);
+let cmd = argv[0];
 const flag = (name) => {
   const i = argv.indexOf(name);
   if (i < 0) return undefined;
@@ -50,8 +51,9 @@ const flag = (name) => {
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let at = ""; // the line that steps is on
 const die = (msg) => {
-  console.error(`FAIL ${msg}`);
+  console.error(`FAIL ${at}${msg}`);
   process.exit(1);
 };
 
@@ -148,10 +150,21 @@ async function cdp(run, kind = "main") {
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
     return r.result.value;
   };
-  return { send, evaluate, close: () => ws.close() };
+  return { send, evaluate, close: () => ws.close(), closed: () => ws.readyState !== WebSocket.OPEN };
 }
 
+// steps keeps one open connection per window here, so only the first step on a window connects.
+let open = null;
+
 async function withPage(run, kind, fn) {
+  if (open) {
+    let c = open.get(kind);
+    if (!c || c.closed()) {
+      c = await cdp(run, kind);
+      open.set(kind, c);
+    }
+    return fn(c);
+  }
   const c = await cdp(run, kind);
   try {
     return await fn(c);
@@ -268,15 +281,10 @@ async function shot(run, name, kind) {
 // ------------------------------------------------------------------ file server
 
 // Deterministic bytes, so served.json can name each file's sha256 before any download.
+// AES in counter mode over zeros gives random-looking bytes that never repeat, in milliseconds.
 function bytesFor(name, size) {
-  const out = Buffer.alloc(size);
-  let off = 0;
-  let block = 0;
-  while (off < size) {
-    const h = crypto.createHash("sha256").update(`${name}:${block++}`).digest();
-    off += h.copy(out, off);
-  }
-  return out;
+  const key = crypto.createHash("sha256").update(name).digest();
+  return crypto.createCipheriv("aes-256-ctr", key, Buffer.alloc(16)).update(Buffer.alloc(size));
 }
 
 // A small ZIP archive for picking files out of it: deflated and stored entries in nested folders,
@@ -433,7 +441,7 @@ async function launch() {
   // The file server outlives this command, so it runs as its own detached process.
   const srv = spawn(process.execPath, [fileURLToPath(import.meta.url), "__serve", dir], { detached: true, stdio: "ignore", windowsHide: true });
   srv.unref();
-  for (let i = 0; i < 100 && !fs.existsSync(path.join(dir, "server.port")); i++) await sleep(100);
+  for (let i = 0; i < 400 && !fs.existsSync(path.join(dir, "server.port")); i++) await sleep(25);
   if (!fs.existsSync(path.join(dir, "server.port"))) die("the file server did not start");
   const serverPort = Number(fs.readFileSync(path.join(dir, "server.port"), "utf8"));
 
@@ -468,7 +476,7 @@ async function closeApp(run) {
     // Closing usually drops the socket before the answer arrives, which is success here.
     return /socket dropped/.test(e.message) ? "asked the window to close" : `could not close the window: ${e.message}`;
   } finally {
-    for (let i = 0; i < 40 && alive(run.pid); i++) await sleep(250);
+    for (let i = 0; i < 200 && alive(run.pid); i++) await sleep(50);
   }
 }
 
@@ -508,7 +516,7 @@ async function waitReady(r) {
     } catch (e) {
       last = e.message;
     }
-    await sleep(500);
+    await sleep(100);
   }
   die(`Downy did not become usable in 60 s (${last}). Run cleanup.`);
 }
@@ -571,7 +579,7 @@ async function cleanup() {
     } catch {}
     steps.push(`stopped file server pid ${run.serverPid}`);
   }
-  for (let i = 0; i < 20 && (alive(run.pid) || alive(run.serverPid)); i++) await sleep(250);
+  for (let i = 0; i < 100 && (alive(run.pid) || alive(run.serverPid)); i++) await sleep(50);
   // Electron's child processes can hold files in data/ for a moment after the main one exits.
   for (const sub of ["data", "downloads"]) {
     const p = path.join(run.dir, sub);
@@ -651,6 +659,59 @@ async function api(method, given, json) {
 
 // ------------------------------------------------------------------ main
 
+// Splits a line into words the way Bash does for plain words, '...' and "...".
+function words(line) {
+  const out = [];
+  let word = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "'" || ch === '"') {
+      word ??= "";
+      for (i++; line[i] !== ch; i++) {
+        if (i >= line.length) throw new Error(`a ${ch} is not closed`);
+        if (ch === '"' && line[i] === "\\" && /["\\]/.test(line[i + 1] || "")) i++;
+        word += line[i];
+      }
+    } else if (/\s/.test(ch)) {
+      if (word !== null) out.push(word);
+      word = null;
+    } else word = (word ?? "") + ch;
+  }
+  if (word !== null) out.push(word);
+  return out;
+}
+
+// Commands that act on one running Downy. launch, restart, cleanup and doctor start, stop or exit, so they stay outside.
+const STEPS = new Set(["click", "type", "key", "drag", "eval", "wait", "shot", "state", "files", "api", "serverlog"]);
+
+// Runs the lines in order in this one process and stops at the first that fails. Starting Node costs
+// about 0.2 s, which is most of what a single command takes.
+async function steps(file) {
+  const lines = fs.readFileSync(file ? path.resolve(file) : 0, "utf8").split(/\r?\n/);
+  const todo = [];
+  lines.forEach((line, i) => {
+    if (!line.trim() || line.trim().startsWith("#")) return;
+    try {
+      const args = words(line);
+      if (!STEPS.has(args[0])) throw new Error(`${args[0]} can't run inside steps. Known: ${[...STEPS].join(", ")}`);
+      todo.push({ n: i + 1, line: line.trim(), args });
+    } catch (e) {
+      die(`line ${i + 1}: ${e.message}. Nothing ran.`);
+    }
+  });
+  if (!todo.length) die("steps got no lines");
+  open = new Map();
+  for (const s of todo) {
+    at = `line ${s.n} (${s.line}): `;
+    argv = s.args;
+    cmd = argv[0];
+    await main();
+  }
+  at = "";
+  for (const c of open.values()) c.close();
+  console.log(`${todo.length} steps ok`);
+}
+
 async function main() {
   const kind = flag("--target") || "main";
   switch (cmd) {
@@ -659,6 +720,7 @@ async function main() {
     case "doctor": return doctor();
     case "cleanup": return cleanup();
     case "restart": return restart();
+    case "steps": return steps(argv[1]);
     case "click": {
       const run = readRun();
       const text = flag("--text");
@@ -719,7 +781,7 @@ async function main() {
         } catch (e) {
           v = e.message;
         }
-        await sleep(300);
+        await sleep(50);
       }
       log(run, `wait TIMEOUT ${argv[1]}`);
       return die(`timed out after ${timeout} ms waiting for ${argv[1]} (last: ${JSON.stringify(v)})`);

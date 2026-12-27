@@ -20,6 +20,7 @@ B=$(node -e "console.log(require(require('fs').readFileSync('.verify/current','u
 - Use the stable handles listed in `../SKILL.md`: ids, `aria-label`, `data-id`, `data-tab`, `data-status`, `data-step`. Use `--text` only for header buttons that have nothing else.
 - Cause every change with `click`, `type` or `key`. Use `eval`, `wait`, `state` and `files` only to read.
 - After each action, `wait` for the state it should cause. Never sleep and hope.
+- Send a row of commands through one `$V steps` call instead of one process each.
 
 ## Proof and skip reporting
 
