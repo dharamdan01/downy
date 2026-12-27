@@ -27,8 +27,8 @@ test("name goes by the title the row shows, not the file on disk", () => {
 });
 
 test("name uses the filename when there is no title", () => {
-  const items = [{ title: "b", finished: 1 }, { title: "", filename: "a.bin", finished: 1 }];
-  assert.deepEqual(titles(items, "name"), ["", "b"]);
+  const items = [{ title: "c", finished: 1 }, { title: "", filename: "b.bin", finished: 1 }, { title: "a", finished: 1 }];
+  assert.deepEqual(titles(items, "name"), ["a", "", "c"]);
 });
 
 test("largest puts files with no known size last", () => {
