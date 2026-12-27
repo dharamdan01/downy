@@ -199,12 +199,13 @@ const SETTLE = `const settle = async (find) => {
   const moving = (el) => document.getAnimations().some((a) => a.playState === "running" && a.effect?.getComputedTiming().endTime !== Infinity && a.effect.target?.contains(el));
   let el = null;
   let last = "";
-  for (let same = 0, i = 0; same < 4 && i < 75; i++) {
+  for (let same = 0, gone = 0, i = 0; same < 4 && gone < 10 && i < 75; i++) {
     if (i) await new Promise((r) => setTimeout(r, 20));
     const now = find();
     if (now && now !== el) now.scrollIntoView({ block: "center", inline: "center" });
     const place = now ? JSON.stringify(now.getBoundingClientRect()) : "";
     same = now && now === el && place === last && !moving(now) ? same + 1 : 0;
+    gone = now ? 0 : gone + 1;
     el = now;
     last = place;
   }
@@ -259,16 +260,25 @@ async function mayClose(run, c, fn) {
   });
   const start = Date.now();
   while ((await openPages(run).catch(() => [])).some((p) => p.id === c.id)) {
-    const waits = !wasBusy && await busy().catch((e) => {
+    // Asked even when it can't change the wait, since it also fails when the window crashed.
+    const isBusy = await busy().catch((e) => {
       if (/crashed/.test(e.message)) throw e;
       return true; // it is closing
     });
-    if (Date.now() - start > (waits ? 10000 : 500)) return;
+    if (Date.now() - start > (isBusy && !wasBusy ? 10000 : 500)) return;
     await sleep(20);
   }
   await sleep(300); // a crash takes the process down a moment after its windows
   const ok = alive(run.pid) && await withPage(run, "main", (m) => m.evaluate("downy.state().then((r) => r.ok)")).catch(() => false);
   if (!ok) throw new Error("Downy stopped answering after this");
+}
+
+// After any other input the confirm window and the countdown must stay. Downy closes a window a moment
+// after the input was answered, so this looks again after 150 ms.
+async function mustStay(run, c) {
+  await sleep(150);
+  if (!(await openPages(run)).some((p) => p.id === c.id)) throw new Error("the window closed after this");
+  await c.evaluate("1"); // fails when the window crashed
 }
 
 // Clicks the centre of the element with real mouse events, like a user.
@@ -299,7 +309,10 @@ async function click(run, sel, kind, text) {
     await c.send("Input.dispatchMouseEvent", { type: "mousePressed", ...at });
     const release = () => c.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at });
     if (kind !== "main" && box.closer) await mayClose(run, c, release);
-    else await release();
+    else {
+      await release();
+      if (kind !== "main") await mustStay(run, c);
+    }
   });
 }
 
@@ -338,6 +351,7 @@ async function drag(run, sel, kind, { dx, dy = 0, steps = 12, mid } = {}) {
       fs.writeFileSync(file, Buffer.from(r.data, "base64"));
     }
     await c.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at, button: "left", buttons: 0, clickCount: 1 });
+    if (kind !== "main") await mustStay(run, c);
   });
   return file;
 }
@@ -369,14 +383,16 @@ async function key(run, name, kind) {
   const k = KEYS[last] || (/^[a-z]$/i.test(last) && { key: last.toLowerCase(), code: `Key${last.toUpperCase()}`, windowsVirtualKeyCode: last.toUpperCase().charCodeAt(0) });
   if (!k || !parts.every((m) => MODIFIERS[m])) throw new Error(`unknown key ${name}. Known: ${Object.keys(KEYS).join(", ")} or a letter, after ${Object.keys(MODIFIERS).join("+, ")}+`);
   const modifiers = parts.reduce((n, m) => n | MODIFIERS[m], 0);
+  const closes = kind !== "main" && CLOSING_KEYS.includes(last);
   await withPage(run, kind, async (c) => {
     const press = async () => {
       await c.send("Input.dispatchKeyEvent", { type: "keyDown", ...k, modifiers });
-      if (kind !== "main" && c.closed()) return; // the key closed it on the way down
+      if (closes && c.closed()) return; // the key closed it on the way down, and mayClose finds a crash
       await c.send("Input.dispatchKeyEvent", { type: "keyUp", key: k.key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode, modifiers });
     };
-    if (kind !== "main" && CLOSING_KEYS.includes(last)) await mayClose(run, c, press);
-    else await press();
+    if (closes) return mayClose(run, c, press);
+    await press();
+    if (kind !== "main") await mustStay(run, c);
   });
 }
 
@@ -911,6 +927,7 @@ async function main() {
             return console.log(JSON.stringify(v, null, 2));
           }
         } catch (e) {
+          if (/the window crashed/.test(e.message)) throw e; // it never comes back
           v = e.message;
         }
         await sleep(50);
