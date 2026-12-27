@@ -29,5 +29,5 @@ Preconditions:
 
 ## Gotchas
 
-- Escape in the confirm window closes it, so the helper prints "the window closed".
+- Escape in the confirm window closes it. The helper waits until it is gone and prints `pressed Escape`.
 - Show file opens Explorer. Don't click it in a run.

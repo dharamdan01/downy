@@ -63,6 +63,8 @@ It checks that the Downy and file server PIDs from `run.json` are alive, the API
 
 All page commands talk to the main window over DevTools. Add `--target prompt` to talk to the confirm window instead, or `--target countdown` for the sleep or shut down countdown. Clicks are real mouse events at the element's centre and keys are real key events, so they go through the same handlers a user triggers. The helper gives the element up to a second to appear and waits until it stops moving, and refuses to click one that is missing, hidden, disabled or covered by something else.
 
+The confirm window and the countdown may close after Enter, Escape or a click on one of their closing buttons (`CLOSERS` in the script). The helper then waits until the window is gone, so the next command can't reach the old one. When a window closes after any other input, or crashes, the command fails. Add a new closing button to `CLOSERS`.
+
 ```bash
 $V type '#url' "$B/file/small.bin"     # clicks the field, then inserts the text at the cursor
 $V type '#url' "$B/login" --replace    # clicks, presses Ctrl+A, then types over the old text
