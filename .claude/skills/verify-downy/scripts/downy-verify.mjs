@@ -187,20 +187,35 @@ const SETTLE = `const settle = async (el) => {
     last = now;
   }
 };
-// What a click at the centre of el would hit instead of el, or "" when it hits el.
-const covered = (el) => {
-  const r = el.getBoundingClientRect();
-  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-  return hit && (el.contains(hit) || hit.closest("label")?.control === el) ? "" : hit ? hit.tagName.toLowerCase() + (hit.id ? "#" + hit.id : "") : "nothing";
-};`;
+`;
+
+// Moves the mouse onto the centre of the element that find (page code) gives, and fails when a click
+// there would hit something else. The mouse goes first, since row buttons only take clicks on hover.
+async function hover(c, sel, find, box) {
+  await c.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
+  const over = await c.evaluate(`(async () => {
+    const el = ${find};
+    if (!el) return "nothing, it is gone";
+    const covered = () => {
+      const hit = document.elementFromPoint(${box.x}, ${box.y});
+      return hit && (el.contains(hit) || hit.closest("label")?.control === el) ? "" : hit ? hit.tagName.toLowerCase() + (hit.id ? "#" + hit.id : "") : "nothing";
+    };
+    for (let i = 0; i < 25 && covered(); i++) await new Promise((r) => setTimeout(r, 20));
+    return covered();
+  })()`);
+  if (over) throw new Error(`${sel} is covered by ${over}`);
+}
 
 // A click or key that closes the confirm window or the countdown can drop the socket before the
-// answer arrives. The window got the input, so that is success. The main window must stay.
-async function mayClose(kind, fn) {
+// answer arrives. The window got the input, so that is success, as long as Downy itself lives on.
+async function mayClose(run, kind, fn) {
   try {
     await fn();
   } catch (e) {
     if (kind === "main" || !/socket dropped/.test(e.message)) throw e;
+    await sleep(300); // a crash takes the process down a moment after its windows
+    const ok = alive(run.pid) && await withPage(run, "main", (c) => c.evaluate("downy.state().then((r) => r.ok)")).catch(() => false);
+    if (!ok) throw new Error("Downy stopped answering after this");
   }
 }
 
@@ -221,16 +236,15 @@ async function click(run, sel, kind, text) {
       await settle(el);
       const r = el.getBoundingClientRect();
       const hidden = r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden";
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden, disabled: !!el.disabled, covered: covered(el) };
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden, disabled: !!el.disabled };
     })()`);
     if (!box) throw new Error(`nothing matches ${sel}${text ? ` with text "${text}"` : ""}`);
     if (box.hidden) throw new Error(`${sel} is not visible`);
     if (box.disabled) throw new Error(`${sel} is disabled`);
-    if (box.covered) throw new Error(`${sel} is covered by ${box.covered}`);
+    await hover(c, sel, `[...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => ${JSON.stringify(text ?? null)} === null || e.textContent.trim() === ${JSON.stringify(text ?? null)})`, box);
     const at = { x: box.x, y: box.y, button: "left", clickCount: 1 };
-    await c.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
     await c.send("Input.dispatchMouseEvent", { type: "mousePressed", ...at });
-    await mayClose(kind, () => c.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at }));
+    await mayClose(run, kind, () => c.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at }));
   });
 }
 
@@ -247,13 +261,12 @@ async function drag(run, sel, kind, { dx, dy = 0, steps = 12, mid } = {}) {
       el.scrollIntoView({ block: "center", inline: "center" });
       await settle(el);
       const r = el.getBoundingClientRect();
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden: r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden", covered: covered(el) };
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden: r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden" };
     })()`);
     if (!box) throw new Error(`nothing matches ${sel}`);
     if (box.hidden) throw new Error(`${sel} is not visible`);
-    if (box.covered) throw new Error(`${sel} is covered by ${box.covered}`);
+    await hover(c, sel, `document.querySelector(${JSON.stringify(sel)})`, box);
     const pause = () => new Promise((r) => setTimeout(r, 16));
-    await c.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
     await c.send("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", buttons: 1, clickCount: 1 });
     let at = { x: box.x, y: box.y };
     for (let i = 1; i <= steps; i++) {
@@ -302,7 +315,7 @@ async function key(run, name, kind) {
   if (!k || !parts.every((m) => MODIFIERS[m])) throw new Error(`unknown key ${name}. Known: ${Object.keys(KEYS).join(", ")} or a letter, after ${Object.keys(MODIFIERS).join("+, ")}+`);
   const modifiers = parts.reduce((n, m) => n | MODIFIERS[m], 0);
   await withPage(run, kind, async (c) => {
-    await mayClose(kind, async () => {
+    await mayClose(run, kind, async () => {
       await c.send("Input.dispatchKeyEvent", { type: "keyDown", ...k, modifiers });
       await c.send("Input.dispatchKeyEvent", { type: "keyUp", key: k.key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode, modifiers });
     });
