@@ -93,7 +93,7 @@ X
 
 With `<<X` Bash fills in `$B` first, and it also acts on every other `$`, backtick and backslash, even between single quotes. Write `<<'X'` when an expression holds one of those, and put the URL in as text. Words split on spaces, `'...'` keeps text as it is and `"..."` takes `\"`, `\\`, `\$` and a backslash before a backtick. A comment needs its own line.
 
-It stops at the first step that fails, names its line and exits 1. An unknown command or an open quote anywhere stops it before the first step, and other mistakes show when their line runs. An `api` step passes whatever status the API answers, so read the printed one. `launch`, `restart`, `doctor` and `cleanup` run on their own. Use a separate command when you need its output for the next one, such as a download's id.
+It stops at the first step that fails, names its line and exits 1. An unknown command or an open quote anywhere stops it before the first step, and other mistakes show when their line runs. An `api` step passes whatever status the API answers, so read the printed one. `launch`, `restart`, `clock`, `doctor` and `cleanup` run on their own. Use a separate command when you need its output for the next one, such as a download's id.
 
 `wait` polls a JavaScript expression in the page until it is truthy (default 30 s) and prints its value. Use it after every action instead of sleeping. `eval` and `wait` are for reading state only. Do not call `downy.pause(...)` or other `window.downy` methods to cause a change: that skips the button a user clicks. Cleanup is the one exception, and it only closes the window.
 
