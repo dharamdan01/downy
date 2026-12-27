@@ -61,7 +61,7 @@ It checks that the Downy and file server PIDs from `run.json` are alive, the API
 
 ## Drive
 
-All page commands talk to the main window over DevTools. Add `--target prompt` to talk to the confirm window instead, or `--target countdown` for the sleep or shut down countdown. Clicks are real mouse events at the element's centre and keys are real key events, so they go through the same handlers a user triggers. The helper refuses to click an element that is missing, hidden or disabled.
+All page commands talk to the main window over DevTools. Add `--target prompt` to talk to the confirm window instead, or `--target countdown` for the sleep or shut down countdown. Clicks are real mouse events at the element's centre and keys are real key events, so they go through the same handlers a user triggers. The helper gives the element up to a second to appear and waits until it stops moving, and refuses to click one that is missing, hidden, disabled or covered by something else.
 
 ```bash
 $V type '#url' "$B/file/small.bin"     # clicks the field, then inserts the text at the cursor
@@ -77,6 +77,23 @@ $V wait 'downy.state().then(r => r.data.downloads.some(d => d.status === "done")
 $V eval 'document.querySelector("#main").dataset.view'
 $V api POST api/file '{"url":"'$B'/file/small.bin","filename":"small.bin"}'   # what the Chrome extension sends
 ```
+
+Put commands that follow each other in one `steps` call. Each separate command starts Node again, which takes about 0.2 s, and a step takes a few milliseconds:
+
+```bash
+$V steps <<X
+# one command per line, without $V
+type '#url' "$B/file/small.bin"
+key Enter
+wait 'downy.state().then(r => r.data.downloads.some(d => d.status === "done"))'
+shot done
+files --save done
+X
+```
+
+With `<<X` Bash fills in `$B` first, and it also acts on every other `$`, backtick and backslash, even between single quotes. Write `<<'X'` when an expression holds one of those, and put the URL in as text. Words split on spaces, `'...'` keeps text as it is and `"..."` takes `\"`, `\\`, `\$` and a backslash before a backtick. A comment needs its own line.
+
+It stops at the first step that fails, names its line and exits 1. An unknown command or an open quote anywhere stops it before the first step, and other mistakes show when their line runs. An `api` step passes whatever status the API answers, so read the printed one. `launch`, `restart`, `clock`, `doctor` and `cleanup` run on their own. Use a separate command when you need its output for the next one, such as a download's id.
 
 `wait` polls a JavaScript expression in the page until it is truthy (default 30 s) and prints its value. Use it after every action instead of sleeping. `eval` and `wait` are for reading state only. Do not call `downy.pause(...)` or other `window.downy` methods to cause a change: that skips the button a user clicks. Cleanup is the one exception, and it only closes the window.
 

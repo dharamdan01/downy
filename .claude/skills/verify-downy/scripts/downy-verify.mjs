@@ -18,6 +18,7 @@
 //   node downy-verify.mjs files [--save name]  files in downloads/ with sha256, checked against served.json
 //   node downy-verify.mjs api <GET|POST> api/<name> [json]   call the local API like the Chrome extension does
 //   node downy-verify.mjs serverlog [file-name]   requests the file server got, one per line
+//   node downy-verify.mjs steps [file]         run many of these commands in one go, one per line, from a file or stdin
 //   node downy-verify.mjs restart              quit Downy and start it again on the same data folder and ports
 //   node downy-verify.mjs cleanup              quit Downy and the file server, delete data/ and downloads/
 //
@@ -40,8 +41,8 @@ const APP = path.join(REPO, "app");
 const VERIFY = path.join(REPO, ".verify");
 const CURRENT = path.join(VERIFY, "current");
 
-const argv = process.argv.slice(2);
-const cmd = argv[0];
+let argv = process.argv.slice(2);
+let cmd = argv[0];
 const flag = (name) => {
   const i = argv.indexOf(name);
   if (i < 0) return undefined;
@@ -51,8 +52,9 @@ const flag = (name) => {
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let at = ""; // the line that steps is on
 const die = (msg) => {
-  console.error(`FAIL ${msg}`);
+  console.error(`FAIL ${at}${msg}`);
   process.exit(1);
 };
 
@@ -140,6 +142,7 @@ async function cdp(run, kind = "main") {
     waiting.clear();
   };
   const send = (method, params = {}) => new Promise((resolve, reject) => {
+    if (ws.readyState !== WebSocket.OPEN) return reject(new Error("the window closed (DevTools socket dropped)"));
     const n = ++id;
     waiting.set(n, { resolve, reject });
     ws.send(JSON.stringify({ id: n, method, params }));
@@ -149,10 +152,21 @@ async function cdp(run, kind = "main") {
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
     return r.result.value;
   };
-  return { send, evaluate, close: () => ws.close() };
+  return { send, evaluate, close: () => ws.close(), closed: () => ws.readyState !== WebSocket.OPEN };
 }
 
+// steps keeps one open connection per window here, so only the first step on a window connects.
+let open = null;
+
 async function withPage(run, kind, fn) {
+  if (open) {
+    let c = open.get(kind);
+    if (!c || c.closed()) {
+      c = await cdp(run, kind);
+      open.set(kind, c);
+    }
+    return fn(c);
+  }
   const c = await cdp(run, kind);
   try {
     return await fn(c);
@@ -161,16 +175,66 @@ async function withPage(run, kind, fn) {
   }
 }
 
+// Page code that resolves once el has stopped moving, such as in a window that still opens or grows.
+// It gives up after 1.5 s, since something may move for good, and the check of what lies there decides.
+const SETTLE = `const settle = async (el) => {
+  const place = () => JSON.stringify(el.getBoundingClientRect());
+  const moving = () => document.getAnimations().some((a) => a.playState === "running" && a.effect?.getComputedTiming().endTime !== Infinity && a.effect.target?.contains(el));
+  let last = place();
+  for (let same = 0, i = 0; same < 4 && i < 75; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    const now = place();
+    same = now === last && !moving() ? same + 1 : 0;
+    last = now;
+  }
+};
+`;
+
+// Moves the mouse onto the centre of the element that find (page code) gives, and fails when a click
+// there would hit something else. The mouse goes first, since row buttons only take clicks on hover.
+async function hover(c, sel, find, box) {
+  await c.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
+  const over = await c.evaluate(`(async () => {
+    const el = ${find};
+    if (!el) return "nothing, it is gone";
+    const covered = () => {
+      const hit = document.elementFromPoint(${box.x}, ${box.y});
+      return hit && (el.contains(hit) || hit.closest("label")?.control === el) ? "" : hit ? hit.tagName.toLowerCase() + (hit.id ? "#" + hit.id : "") : "nothing";
+    };
+    for (let i = 0; i < 25 && covered(); i++) await new Promise((r) => setTimeout(r, 20));
+    return covered();
+  })()`);
+  if (over) throw new Error(`${sel} is covered by ${over}`);
+}
+
+// A click or key that closes the confirm window or the countdown can drop the socket before the
+// answer arrives. The window got the input, so that is success, as long as Downy itself lives on.
+async function mayClose(run, kind, fn) {
+  try {
+    await fn();
+  } catch (e) {
+    if (kind === "main" || !/socket dropped/.test(e.message)) throw e;
+    await sleep(300); // a crash takes the process down a moment after its windows
+    const ok = alive(run.pid) && await withPage(run, "main", (c) => c.evaluate("downy.state().then((r) => r.ok)")).catch(() => false);
+    if (!ok) throw new Error("Downy stopped answering after this");
+  }
+}
+
 // Clicks the centre of the element with real mouse events, like a user.
 // With text, the element is the first match of sel whose trimmed text equals it, for buttons
 // that have no id or aria-label, such as "Clear from list".
 async function click(run, sel, kind, text) {
   await withPage(run, kind, async (c) => {
-    const box = await c.evaluate(`(() => {
+    const box = await c.evaluate(`(async () => {
+      ${SETTLE}
       const text = ${JSON.stringify(text ?? null)};
-      const el = [...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => text === null || e.textContent.trim() === text);
+      const find = () => [...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => text === null || e.textContent.trim() === text);
+      // The step before may have only just caused it, so it gets a second to appear.
+      for (let i = 0; i < 50 && !find()?.getClientRects().length; i++) await new Promise((r) => setTimeout(r, 20));
+      const el = find();
       if (!el) return null;
       el.scrollIntoView({ block: "center", inline: "center" });
+      await settle(el);
       const r = el.getBoundingClientRect();
       const hidden = r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden";
       return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden, disabled: !!el.disabled };
@@ -178,10 +242,10 @@ async function click(run, sel, kind, text) {
     if (!box) throw new Error(`nothing matches ${sel}${text ? ` with text "${text}"` : ""}`);
     if (box.hidden) throw new Error(`${sel} is not visible`);
     if (box.disabled) throw new Error(`${sel} is disabled`);
+    await hover(c, sel, `[...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => ${JSON.stringify(text ?? null)} === null || e.textContent.trim() === ${JSON.stringify(text ?? null)})`, box);
     const at = { x: box.x, y: box.y, button: "left", clickCount: 1 };
-    await c.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
     await c.send("Input.dispatchMouseEvent", { type: "mousePressed", ...at });
-    await c.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at });
+    await mayClose(run, kind, () => c.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at }));
   });
 }
 
@@ -191,17 +255,19 @@ async function click(run, sel, kind, text) {
 async function drag(run, sel, kind, { dx, dy = 0, steps = 12, mid } = {}) {
   let file = null;
   await withPage(run, kind, async (c) => {
-    const box = await c.evaluate(`(() => {
+    const box = await c.evaluate(`(async () => {
+      ${SETTLE}
       const el = document.querySelector(${JSON.stringify(sel)});
       if (!el) return null;
       el.scrollIntoView({ block: "center", inline: "center" });
+      await settle(el);
       const r = el.getBoundingClientRect();
       return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden: r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden" };
     })()`);
     if (!box) throw new Error(`nothing matches ${sel}`);
     if (box.hidden) throw new Error(`${sel} is not visible`);
+    await hover(c, sel, `document.querySelector(${JSON.stringify(sel)})`, box);
     const pause = () => new Promise((r) => setTimeout(r, 16));
-    await c.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
     await c.send("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", buttons: 1, clickCount: 1 });
     let at = { x: box.x, y: box.y };
     for (let i = 1; i <= steps; i++) {
@@ -250,8 +316,10 @@ async function key(run, name, kind) {
   if (!k || !parts.every((m) => MODIFIERS[m])) throw new Error(`unknown key ${name}. Known: ${Object.keys(KEYS).join(", ")} or a letter, after ${Object.keys(MODIFIERS).join("+, ")}+`);
   const modifiers = parts.reduce((n, m) => n | MODIFIERS[m], 0);
   await withPage(run, kind, async (c) => {
-    await c.send("Input.dispatchKeyEvent", { type: "keyDown", ...k, modifiers });
-    await c.send("Input.dispatchKeyEvent", { type: "keyUp", key: k.key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode, modifiers });
+    await mayClose(run, kind, async () => {
+      await c.send("Input.dispatchKeyEvent", { type: "keyDown", ...k, modifiers });
+      await c.send("Input.dispatchKeyEvent", { type: "keyUp", key: k.key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode, modifiers });
+    });
   });
 }
 
@@ -269,15 +337,10 @@ async function shot(run, name, kind) {
 // ------------------------------------------------------------------ file server
 
 // Deterministic bytes, so served.json can name each file's sha256 before any download.
+// AES in counter mode over zeros gives random-looking bytes that never repeat, in milliseconds.
 function bytesFor(name, size) {
-  const out = Buffer.alloc(size);
-  let off = 0;
-  let block = 0;
-  while (off < size) {
-    const h = crypto.createHash("sha256").update(`${name}:${block++}`).digest();
-    off += h.copy(out, off);
-  }
-  return out;
+  const key = crypto.createHash("sha256").update(name).digest();
+  return crypto.createCipheriv("aes-256-ctr", key, Buffer.alloc(16)).update(Buffer.alloc(size));
 }
 
 // A small ZIP archive for picking files out of it: deflated and stored entries in nested folders,
@@ -434,7 +497,7 @@ async function launch() {
   // The file server outlives this command, so it runs as its own detached process.
   const srv = spawn(process.execPath, [fileURLToPath(import.meta.url), "__serve", dir], { detached: true, stdio: "ignore", windowsHide: true });
   srv.unref();
-  for (let i = 0; i < 100 && !fs.existsSync(path.join(dir, "server.port")); i++) await sleep(100);
+  for (let i = 0; i < 400 && !fs.existsSync(path.join(dir, "server.port")); i++) await sleep(25);
   if (!fs.existsSync(path.join(dir, "server.port"))) die("the file server did not start");
   const serverPort = Number(fs.readFileSync(path.join(dir, "server.port"), "utf8"));
 
@@ -470,7 +533,7 @@ async function closeApp(run) {
     // Closing usually drops the socket before the answer arrives, which is success here.
     return /socket dropped/.test(e.message) ? "asked the window to close" : `could not close the window: ${e.message}`;
   } finally {
-    for (let i = 0; i < 40 && alive(run.pid); i++) await sleep(250);
+    for (let i = 0; i < 200 && alive(run.pid); i++) await sleep(50);
   }
 }
 
@@ -525,7 +588,7 @@ async function waitReady(r) {
     } catch (e) {
       last = e.message;
     }
-    await sleep(500);
+    await sleep(100);
   }
   die(`Downy did not become usable in 60 s (${last}). Run cleanup.`);
 }
@@ -588,7 +651,7 @@ async function cleanup() {
     } catch {}
     steps.push(`stopped file server pid ${run.serverPid}`);
   }
-  for (let i = 0; i < 20 && (alive(run.pid) || alive(run.serverPid)); i++) await sleep(250);
+  for (let i = 0; i < 100 && (alive(run.pid) || alive(run.serverPid)); i++) await sleep(50);
   // Electron's child processes can hold files in data/ for a moment after the main one exits.
   for (const sub of ["data", "downloads"]) {
     const p = path.join(run.dir, sub);
@@ -669,6 +732,60 @@ async function api(method, given, json) {
 
 // ------------------------------------------------------------------ main
 
+// Splits a line into words the way Bash does for plain words, '...' and "...".
+function words(line) {
+  const out = [];
+  let word = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "'" || ch === '"') {
+      word ??= "";
+      for (i++; line[i] !== ch; i++) {
+        if (i >= line.length) throw new Error(`a ${ch} is not closed`);
+        if (ch === '"' && line[i] === "\\" && /["\\$`]/.test(line[i + 1] || "")) i++;
+        word += line[i];
+      }
+    } else if (/\s/.test(ch)) {
+      if (word !== null) out.push(word);
+      word = null;
+    } else word = (word ?? "") + ch;
+  }
+  if (word !== null) out.push(word);
+  return out;
+}
+
+// Commands that act on one running Downy. launch, restart, cleanup and doctor start, stop or exit, so they stay outside.
+const STEPS = new Set(["click", "type", "key", "drag", "eval", "wait", "shot", "state", "files", "api", "serverlog"]);
+
+// Runs the lines in order in this one process and stops at the first that fails. Starting Node costs
+// about 0.2 s, which is most of what a single command takes.
+async function steps(file, ...more) {
+  if (more.length || file?.startsWith("--")) die("steps takes one file or stdin. Put flags such as --target on the lines");
+  const lines = fs.readFileSync(file ? path.resolve(file) : 0, "utf8").split(/\r?\n/);
+  const todo = [];
+  lines.forEach((line, i) => {
+    if (!line.trim() || line.trim().startsWith("#")) return;
+    try {
+      const args = words(line);
+      if (!STEPS.has(args[0])) throw new Error(`${args[0]} can't run inside steps. Known: ${[...STEPS].join(", ")}`);
+      todo.push({ n: i + 1, line: line.trim(), args });
+    } catch (e) {
+      die(`line ${i + 1}: ${e.message}. Nothing ran.`);
+    }
+  });
+  if (!todo.length) die("steps got no lines");
+  open = new Map();
+  for (const s of todo) {
+    at = `line ${s.n} (${s.line}): `;
+    argv = s.args;
+    cmd = argv[0];
+    await main();
+  }
+  at = "";
+  for (const c of open.values()) c.close();
+  console.log(`${todo.length} steps ok`);
+}
+
 async function main() {
   const kind = flag("--target") || "main";
   switch (cmd) {
@@ -678,6 +795,7 @@ async function main() {
     case "clock": return console.log(clock(argv[1]));
     case "cleanup": return cleanup();
     case "restart": return restart();
+    case "steps": return steps(...process.argv.slice(3));
     case "click": {
       const run = readRun();
       const text = flag("--text");
@@ -738,7 +856,7 @@ async function main() {
         } catch (e) {
           v = e.message;
         }
-        await sleep(300);
+        await sleep(50);
       }
       log(run, `wait TIMEOUT ${argv[1]}`);
       return die(`timed out after ${timeout} ms waiting for ${argv[1]} (last: ${JSON.stringify(v)})`);
