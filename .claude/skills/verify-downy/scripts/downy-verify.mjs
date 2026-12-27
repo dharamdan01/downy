@@ -141,6 +141,7 @@ async function cdp(run, kind = "main") {
     waiting.clear();
   };
   const send = (method, params = {}) => new Promise((resolve, reject) => {
+    if (ws.readyState !== WebSocket.OPEN) return reject(new Error("the window closed (DevTools socket dropped)"));
     const n = ++id;
     waiting.set(n, { resolve, reject });
     ws.send(JSON.stringify({ id: n, method, params }));
@@ -173,27 +174,60 @@ async function withPage(run, kind, fn) {
   }
 }
 
+// Page code that resolves once el has stopped moving, such as in a window that still opens or grows.
+// It gives up after 1.5 s, since something may move for good, and the check of what lies there decides.
+const SETTLE = `const settle = async (el) => {
+  const place = () => JSON.stringify(el.getBoundingClientRect());
+  const moving = () => document.getAnimations().some((a) => a.playState === "running" && a.effect?.getComputedTiming().endTime !== Infinity && a.effect.target?.contains(el));
+  let last = place();
+  for (let same = 0, i = 0; same < 4 && i < 75; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    const now = place();
+    same = now === last && !moving() ? same + 1 : 0;
+    last = now;
+  }
+};
+// What a click at the centre of el would hit instead of el, or "" when it hits el.
+const covered = (el) => {
+  const r = el.getBoundingClientRect();
+  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  return hit && (el.contains(hit) || hit.closest("label")?.control === el) ? "" : hit ? hit.tagName.toLowerCase() + (hit.id ? "#" + hit.id : "") : "nothing";
+};`;
+
+// A click or key that closes the confirm window or the countdown can drop the socket before the
+// answer arrives. The window got the input, so that is success. The main window must stay.
+async function mayClose(kind, fn) {
+  try {
+    await fn();
+  } catch (e) {
+    if (kind === "main" || !/socket dropped/.test(e.message)) throw e;
+  }
+}
+
 // Clicks the centre of the element with real mouse events, like a user.
 // With text, the element is the first match of sel whose trimmed text equals it, for buttons
 // that have no id or aria-label, such as "Clear from list".
 async function click(run, sel, kind, text) {
   await withPage(run, kind, async (c) => {
-    const box = await c.evaluate(`(() => {
+    const box = await c.evaluate(`(async () => {
+      ${SETTLE}
       const text = ${JSON.stringify(text ?? null)};
       const el = [...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => text === null || e.textContent.trim() === text);
       if (!el) return null;
       el.scrollIntoView({ block: "center", inline: "center" });
+      await settle(el);
       const r = el.getBoundingClientRect();
       const hidden = r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden";
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden, disabled: !!el.disabled };
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden, disabled: !!el.disabled, covered: covered(el) };
     })()`);
     if (!box) throw new Error(`nothing matches ${sel}${text ? ` with text "${text}"` : ""}`);
     if (box.hidden) throw new Error(`${sel} is not visible`);
     if (box.disabled) throw new Error(`${sel} is disabled`);
+    if (box.covered) throw new Error(`${sel} is covered by ${box.covered}`);
     const at = { x: box.x, y: box.y, button: "left", clickCount: 1 };
     await c.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
     await c.send("Input.dispatchMouseEvent", { type: "mousePressed", ...at });
-    await c.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at });
+    await mayClose(kind, () => c.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at }));
   });
 }
 
@@ -203,15 +237,18 @@ async function click(run, sel, kind, text) {
 async function drag(run, sel, kind, { dx, dy = 0, steps = 12, mid } = {}) {
   let file = null;
   await withPage(run, kind, async (c) => {
-    const box = await c.evaluate(`(() => {
+    const box = await c.evaluate(`(async () => {
+      ${SETTLE}
       const el = document.querySelector(${JSON.stringify(sel)});
       if (!el) return null;
       el.scrollIntoView({ block: "center", inline: "center" });
+      await settle(el);
       const r = el.getBoundingClientRect();
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden: r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden" };
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden: r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden", covered: covered(el) };
     })()`);
     if (!box) throw new Error(`nothing matches ${sel}`);
     if (box.hidden) throw new Error(`${sel} is not visible`);
+    if (box.covered) throw new Error(`${sel} is covered by ${box.covered}`);
     const pause = () => new Promise((r) => setTimeout(r, 16));
     await c.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
     await c.send("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", buttons: 1, clickCount: 1 });
@@ -262,8 +299,10 @@ async function key(run, name, kind) {
   if (!k || !parts.every((m) => MODIFIERS[m])) throw new Error(`unknown key ${name}. Known: ${Object.keys(KEYS).join(", ")} or a letter, after ${Object.keys(MODIFIERS).join("+, ")}+`);
   const modifiers = parts.reduce((n, m) => n | MODIFIERS[m], 0);
   await withPage(run, kind, async (c) => {
-    await c.send("Input.dispatchKeyEvent", { type: "keyDown", ...k, modifiers });
-    await c.send("Input.dispatchKeyEvent", { type: "keyUp", key: k.key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode, modifiers });
+    await mayClose(kind, async () => {
+      await c.send("Input.dispatchKeyEvent", { type: "keyDown", ...k, modifiers });
+      await c.send("Input.dispatchKeyEvent", { type: "keyUp", key: k.key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode, modifiers });
+    });
   });
 }
 
@@ -669,7 +708,7 @@ function words(line) {
       word ??= "";
       for (i++; line[i] !== ch; i++) {
         if (i >= line.length) throw new Error(`a ${ch} is not closed`);
-        if (ch === '"' && line[i] === "\\" && /["\\]/.test(line[i + 1] || "")) i++;
+        if (ch === '"' && line[i] === "\\" && /["\\$`]/.test(line[i + 1] || "")) i++;
         word += line[i];
       }
     } else if (/\s/.test(ch)) {
@@ -686,7 +725,8 @@ const STEPS = new Set(["click", "type", "key", "drag", "eval", "wait", "shot", "
 
 // Runs the lines in order in this one process and stops at the first that fails. Starting Node costs
 // about 0.2 s, which is most of what a single command takes.
-async function steps(file) {
+async function steps(file, ...more) {
+  if (more.length || file?.startsWith("--")) die("steps takes one file or stdin. Put flags such as --target on the lines");
   const lines = fs.readFileSync(file ? path.resolve(file) : 0, "utf8").split(/\r?\n/);
   const todo = [];
   lines.forEach((line, i) => {
@@ -720,7 +760,7 @@ async function main() {
     case "doctor": return doctor();
     case "cleanup": return cleanup();
     case "restart": return restart();
-    case "steps": return steps(argv[1]);
+    case "steps": return steps(...process.argv.slice(3));
     case "click": {
       const run = readRun();
       const text = flag("--text");

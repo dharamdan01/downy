@@ -35,6 +35,6 @@ Preconditions:
 - The top folder `Sample` has `--depth: 0`. Folder rows are `.ft-row.dir`, and their name is a button that opens or closes the folder, so click `.ft-box` to tick.
 - Find a file by `.ft-name[title$="<name>"]`. The title holds the full path inside the archive.
 - One picked file lands in `Downloads\` with no folder, and its row is titled "<file> from <archive>". Several land in `Downloads\<archive name>\`.
-- Clicking `#go` closes the confirm window, so the helper prints "the window closed". Add `|| true` in a chain.
+- Clicking `#go` closes the confirm window. The helper counts that as success.
 - `zip.js` builds a part per run of picked files, joining runs less than 1 MB apart. Picking `readme.txt` and `data.json`, which `big.bin` sits between, makes two parts (`<id>.zip1.bin`, `<id>.zip2.bin`).
 - `zip-plain` needs a ZIP on a server without Range. The fixture has Range, so `paste-norange` style proof needs a new fixture. Unit tests in `app/test/zip.test.js` cover it.
