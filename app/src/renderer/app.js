@@ -2595,11 +2595,15 @@ function wire() {
     else if (isYoutube(url)) getFormats(url);
     else addFile(url);
   });
-  // Pressing a button would move the focus to it, which shows or hides the hint. In the composer at
-  // the bottom that moves the button away before the mouse is let go, and the click is lost.
-  $("composer").addEventListener("mousedown", (e) => {
-    if (e.target.closest("button")) e.preventDefault();
-  });
+  // Pressing one of these would focus it, which shows or hides the hint. In the composer at the bottom
+  // that moves the button away before the mouse is let go, and the click is lost. So the focus waits for
+  // the click. A click with detail 0 comes from the keyboard, such as Enter in the link box.
+  for (const btn of [$("scheduleBtn"), $("sendBtn")]) {
+    btn.addEventListener("mousedown", (e) => e.preventDefault());
+    btn.addEventListener("click", (e) => {
+      if (e.detail) btn.focus();
+    });
+  }
   $("scheduleBtn").onclick = () => {
     state.scheduleMode = !state.scheduleMode;
     $("scheduleBtn").setAttribute("aria-pressed", String(state.scheduleMode));
