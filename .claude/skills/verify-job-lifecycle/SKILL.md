@@ -26,7 +26,7 @@ Changes to formats, file names, progress, `tick()`, folders or yt-dlp arguments 
 bash formal/check.sh
 ```
 
-It needs Java 11 or later (CI uses Temurin 21) and curl. The first run downloads `tla2tools.jar` 1.7.4 to `~/.cache/downy-tla` and checks its SHA-256. A run takes about 40 seconds on 24 cores. The `model` job in `.github/workflows/check.yml` runs the same script.
+It needs Java 11 or later (CI uses Temurin 21) and curl. The first run downloads `tla2tools.jar` 1.7.4 to `~/.cache/downy-tla` and checks its SHA-256. A run takes about 40 seconds on 24 cores. The `model` jobs in `.github/workflows/check.yml` run the same script, with `faithful-max1.cfg`, `faithful-max2.cfg` and `bug-*.cfg` on a runner each. A new faithful config needs its own entry in that job's matrix.
 
 Each config prints one line. All of them must say `pass`.
 

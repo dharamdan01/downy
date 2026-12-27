@@ -54,7 +54,12 @@ jobs:
 
   model:
     # TLC checks the TLA+ model of the download queue in formal/ and replays the bugs it guards against.
+    # The two large configs get a runner each, since one after the other they are the slowest part of this workflow.
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        configs: [faithful-max1.cfg, faithful-max2.cfg, "bug-*.cfg"]
     steps:
       - uses: actions/checkout@v5
 
@@ -69,4 +74,6 @@ jobs:
           key: tla2tools-${{ hashFiles('formal/check.sh') }}
 
       - name: Model-check the download queue
-        run: bash formal/check.sh
+        env:
+          CONFIGS: ${{ matrix.configs }}
+        run: bash formal/check.sh "$CONFIGS"
