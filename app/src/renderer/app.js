@@ -10,6 +10,7 @@ const state = {
   steps: 2, // steps on the first-run welcome screen: 3 when tools need installing
   toolsMode: "first", // "first" run, "missing" at a later start, or "settings"
   tab: "downloads", // "downloads", "done" or "failed"
+  finishedSort: "newest", // order of files in the Finished tab
   folder: null, // a folder picked on the Finished tab, such as "YouTube/1080p"
   query: "", // search text on the Finished and Failed tabs
   terms: [], // parsed terms of state.query
@@ -322,6 +323,16 @@ const FMT_SHORT_THIS_YEAR = new Intl.DateTimeFormat([], { day: "numeric", month:
 const FMT_SHORT_OTHER_YEAR = new Intl.DateTimeFormat([], { day: "numeric", month: "short", year: "numeric" });
 const byOrder = (a, b) => (a.order ?? a.created) - (b.order ?? b.created) || a.created - b.created;
 const newest = (a, b) => (b.finished || b.created) - (a.finished || a.created);
+
+const finishedName = (d) => d.filename || d.title || "";
+const finishedSize = (d) => d.downloaded || d.expected || 0;
+function finishedOrder(a, b) {
+  if (state.finishedSort === "name") {
+    return finishedName(a).localeCompare(finishedName(b), undefined, { numeric: true, sensitivity: "base" }) || newest(a, b);
+  }
+  if (state.finishedSort === "largest") return finishedSize(b) - finishedSize(a) || newest(a, b);
+  return newest(a, b);
+}
 // Running and paused files get a row with the segment bar. Waiting, finished and failed ones a 46px row.
 // Files in a batch are short lines inside their batch.
 const isFull = (d) => LIVE.has(d.status) || d.status === "paused";
@@ -432,7 +443,10 @@ function groups(view, snap) {
       const d = src[i];
       if ((!state.folder || inFolder(d, state.folder)) && (!match || found(d))) items.push(d);
     }
-    items.sort(newest);
+    items.sort(finishedOrder);
+    if (state.finishedSort !== "newest") {
+      return items.length ? [{ id: "finished-sorted", key: "finished-sorted", plain: true, items }] : [];
+    }
     // Items are sorted newest first, so consecutive rows share a local calendar day.
     const out = [];
     let curStart = 0;
@@ -902,6 +916,8 @@ function renderViewHead(view, snap) {
   }
   const input = $("search");
   if (document.activeElement !== input && input.value !== state.query) input.value = state.query;
+  $("finishedSortWrap").hidden = view !== "done";
+  $("finishedSort").value = state.finishedSort;
   input.placeholder = view === "done" ? "Search finished files" : "Search failed files";
   input.setAttribute("aria-label", input.placeholder);
   $("searchClear").hidden = !state.query;
@@ -1103,7 +1119,7 @@ function render() {
   const seenRows = new Set();
   const seenSecs = new Set();
   let prevSec = null;
-  const listKey = JSON.stringify([view, state.folder, state.query]);
+  const listKey = JSON.stringify([view, state.folder, state.query, state.finishedSort]);
   if (state.listKey !== listKey) {
     state.listKey = listKey;
     state.shownRows = LIST_STEP;
@@ -2662,6 +2678,10 @@ function wire() {
     render();
   });
   $("searchClear").onclick = () => clearSearch(true);
+  $("finishedSort").addEventListener("change", (e) => {
+    state.finishedSort = e.target.value;
+    render();
+  });
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f") {
       if (document.querySelector("dialog[open]")) return;

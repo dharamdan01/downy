@@ -179,6 +179,9 @@ body:has(.main:not([data-view="idle"])) .sky::after { opacity: 1; }
 .view-title { font-size: 28px; font-weight: 600; letter-spacing: -.02em; }
 .view-meta { color: var(--muted); font-size: 13.5px; font-variant-numeric: tabular-nums; }
 .view-acts { margin-left: auto; display: flex; gap: 6px; align-self: center; text-shadow: none; }
+.finished-sort { display: inline-flex; align-items: center; gap: 8px; margin-top: 12px; color: var(--muted); font-size: 13px; }
+.finished-sort[hidden] { display: none; }
+.finished-sort select { border: 1px solid var(--line); border-radius: 8px; background: var(--inset-glass); padding: 5px 10px; color: var(--text); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; text-shadow: none; }
 .chip {
   display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px; border-radius: 8px;
