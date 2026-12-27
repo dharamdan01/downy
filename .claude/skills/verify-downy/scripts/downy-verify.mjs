@@ -6,6 +6,7 @@
 //   node downy-verify.mjs launch [--fresh] [--history file.json]   start Downy + the local file server, wait until usable
 //                                              --history starts Downy with that file as its downloads.json
 //   node downy-verify.mjs doctor               read-only health check of the current run
+//   node downy-verify.mjs clock <HH:MM|real>   move the download schedule's clock to the next HH:MM, or back to the real time
 //   node downy-verify.mjs click <css> [--text "Button text"] [--target prompt]
 //   node downy-verify.mjs type <css> <text> [--replace] [--target prompt]   --replace presses Ctrl+A first
 //   node downy-verify.mjs key <Enter|Escape|Tab|ArrowLeft|...|Shift+ArrowRight|Ctrl+F> [--target prompt]
@@ -17,7 +18,6 @@
 //   node downy-verify.mjs files [--save name]  files in downloads/ with sha256, checked against served.json
 //   node downy-verify.mjs api <GET|POST> api/<name> [json]   call the local API like the Chrome extension does
 //   node downy-verify.mjs serverlog [file-name]   requests the file server got, one per line
-//   node downy-verify.mjs clock <HH:MM|real>   move the download schedule's clock to the next HH:MM, or back to the real time
 //   node downy-verify.mjs restart              quit Downy and start it again on the same data folder and ports
 //   node downy-verify.mjs cleanup              quit Downy and the file server, delete data/ and downloads/
 //
@@ -682,9 +682,9 @@ async function main() {
     case "launch": return launch();
     case "__serve": return serve(argv[1]);
     case "doctor": return doctor();
+    case "clock": return console.log(clock(argv[1]));
     case "cleanup": return cleanup();
     case "restart": return restart();
-    case "clock": return console.log(clock(argv[1]));
     case "click": {
       const run = readRun();
       const text = flag("--text");
