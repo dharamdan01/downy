@@ -1,3 +1,4 @@
+// Property tests for the download manager's saved list and queue. Each property states a rule that an earlier fix made true.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");

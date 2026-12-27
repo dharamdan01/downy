@@ -34,12 +34,20 @@ function deterministicBuffer(size, seed = 0x5a) {
   return buf;
 }
 
+// The API server reads its port once, so a test file keeps one port and binds it again for each test.
+// Test files run at the same time. Each starts looking at its own place, below the ports the system
+// hands out for listen(0), so no other test can take the port in between.
 async function freePort() {
-  const s = net.createServer();
-  await new Promise((resolve) => s.listen(0, "127.0.0.1", resolve));
-  const { port } = s.address();
-  await new Promise((resolve) => s.close(resolve));
-  return port;
+  for (let port = 20000 + (process.pid % 12000); ; port += 1) {
+    const s = net.createServer();
+    const free = await new Promise((resolve) => {
+      s.once("error", () => resolve(false));
+      s.listen(port, "127.0.0.1", () => resolve(true));
+    });
+    if (!free) continue;
+    await new Promise((resolve) => s.close(resolve));
+    return port;
+  }
 }
 
 function parseSingleJson(text, label = "output") {

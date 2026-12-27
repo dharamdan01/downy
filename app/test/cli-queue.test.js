@@ -81,7 +81,8 @@ test("downy remove takes finished and paused downloads off the list and refuses 
   const listedIds = async () => parseSingleJson((await runCli(["list", "--json"])).stdout).map((d) => d.id);
 
   const done = await add("fast.bin", "remove-done.bin", "--wait");
-  const slow = await add("slow.bin", "remove-slow.bin");
+  // Slow enough to still run after the commands below, each of which starts a process.
+  const slow = await add("slow.bin", "remove-slow.bin", "--limit", "50K");
 
   const removeDone = await runCli(["remove", done.id, "--json"]);
   assert.equal(removeDone.code, EXIT.OK, removeDone.stderr);
