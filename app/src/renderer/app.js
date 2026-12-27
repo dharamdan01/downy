@@ -2601,7 +2601,7 @@ function wire() {
   for (const btn of [$("scheduleBtn"), $("sendBtn")]) {
     btn.addEventListener("mousedown", (e) => e.preventDefault());
     btn.addEventListener("click", (e) => {
-      if (e.detail) btn.focus();
+      if (e.detail) btn.focus({ focusVisible: false }); // no keyboard focus ring or tooltip after a mouse click
     });
   }
   $("scheduleBtn").onclick = () => {
