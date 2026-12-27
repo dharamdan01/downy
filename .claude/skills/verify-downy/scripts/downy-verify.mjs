@@ -229,6 +229,20 @@ async function hover(c, sel, find, box) {
   if (over) throw new Error(`${sel} is covered by ${over}`);
 }
 
+// Measures the element with measure and moves the mouse onto it. When something else lies there, the
+// element may have moved since, as the link box does when its hint shows, so it measures again.
+async function aim(c, sel, find, measure) {
+  for (let tries = 3; ; tries--) {
+    const box = await measure();
+    try {
+      await hover(c, sel, find, box);
+      return box;
+    } catch (e) {
+      if (tries === 1 || !/ is covered by /.test(e.message)) throw e;
+    }
+  }
+}
+
 // What closes the confirm window or the countdown when it is clicked, and the keys that do.
 const CLOSERS = "#go, #schedule, #cancel, #close, #gClose, .rm";
 const CLOSING_KEYS = ["Enter", "Escape"];
@@ -261,23 +275,26 @@ async function mayClose(run, c, fn) {
 // With text, the element is the first match of sel whose trimmed text equals it, for buttons
 // that have no id or aria-label, such as "Clear from list".
 async function click(run, sel, kind, text) {
+  const want = JSON.stringify(text ?? null);
+  const find = `[...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => ${want} === null || e.textContent.trim() === ${want})`;
   await withPage(run, kind, async (c) => {
-    const box = await c.evaluate(`(async () => {
-      ${SETTLE}
-      const text = ${JSON.stringify(text ?? null)};
-      const find = () => [...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => text === null || e.textContent.trim() === text);
-      // The step before may have only just caused it, so it gets a second to appear.
-      for (let i = 0; i < 50 && !find()?.getClientRects().length; i++) await new Promise((r) => setTimeout(r, 20));
-      const el = await settle(find);
-      if (!el) return null;
-      const r = el.getBoundingClientRect();
-      const hidden = r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden";
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden, disabled: !!el.disabled, closer: !!el.closest(${JSON.stringify(CLOSERS)}) };
-    })()`);
-    if (!box) throw new Error(`nothing matches ${sel}${text ? ` with text "${text}"` : ""}`);
-    if (box.hidden) throw new Error(`${sel} is not visible`);
-    if (box.disabled) throw new Error(`${sel} is disabled`);
-    await hover(c, sel, `[...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => ${JSON.stringify(text ?? null)} === null || e.textContent.trim() === ${JSON.stringify(text ?? null)})`, box);
+    const box = await aim(c, sel, find, async () => {
+      const box = await c.evaluate(`(async () => {
+        ${SETTLE}
+        const find = () => ${find};
+        // The step before may have only just caused it, so it gets a second to appear.
+        for (let i = 0; i < 50 && !find()?.getClientRects().length; i++) await new Promise((r) => setTimeout(r, 20));
+        const el = await settle(find);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        const hidden = r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden";
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden, disabled: !!el.disabled, closer: !!el.closest(${JSON.stringify(CLOSERS)}) };
+      })()`);
+      if (!box) throw new Error(`nothing matches ${sel}${text ? ` with text "${text}"` : ""}`);
+      if (box.hidden) throw new Error(`${sel} is not visible`);
+      if (box.disabled) throw new Error(`${sel} is disabled`);
+      return box;
+    });
     const at = { x: box.x, y: box.y, button: "left", clickCount: 1 };
     await c.send("Input.dispatchMouseEvent", { type: "mousePressed", ...at });
     const release = () => c.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at });
@@ -292,16 +309,18 @@ async function click(run, sel, kind, text) {
 async function drag(run, sel, kind, { dx, dy = 0, steps = 12, mid } = {}) {
   let file = null;
   await withPage(run, kind, async (c) => {
-    const box = await c.evaluate(`(async () => {
-      ${SETTLE}
-      const el = await settle(() => document.querySelector(${JSON.stringify(sel)}));
-      if (!el) return null;
-      const r = el.getBoundingClientRect();
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden: r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden" };
-    })()`);
-    if (!box) throw new Error(`nothing matches ${sel}`);
-    if (box.hidden) throw new Error(`${sel} is not visible`);
-    await hover(c, sel, `document.querySelector(${JSON.stringify(sel)})`, box);
+    const box = await aim(c, sel, `document.querySelector(${JSON.stringify(sel)})`, async () => {
+      const box = await c.evaluate(`(async () => {
+        ${SETTLE}
+        const el = await settle(() => document.querySelector(${JSON.stringify(sel)}));
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden: r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden" };
+      })()`);
+      if (!box) throw new Error(`nothing matches ${sel}`);
+      if (box.hidden) throw new Error(`${sel} is not visible`);
+      return box;
+    });
     const pause = () => new Promise((r) => setTimeout(r, 16));
     await c.send("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", buttons: 1, clickCount: 1 });
     let at = { x: box.x, y: box.y };
