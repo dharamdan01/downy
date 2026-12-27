@@ -6,6 +6,7 @@
 //   node downy-verify.mjs launch [--fresh] [--history file.json]   start Downy + the local file server, wait until usable
 //                                              --history starts Downy with that file as its downloads.json
 //   node downy-verify.mjs doctor               read-only health check of the current run
+//   node downy-verify.mjs clock <HH:MM>        move the download schedule's clock forward to the next HH:MM
 //   node downy-verify.mjs click <css> [--text "Button text"] [--target prompt]
 //   node downy-verify.mjs type <css> <text> [--replace] [--target prompt]   --replace presses Ctrl+A first
 //   node downy-verify.mjs key <Enter|Escape|Tab|ArrowLeft|...|Shift+ArrowRight|Ctrl+F> [--target prompt]
@@ -511,12 +512,13 @@ async function launch() {
 }
 
 // Sleep and shut down from the download schedule only write a line to evidence/power.log.
+// clock.cjs lets the clock command move the schedule's clock, which it reads from the file clock.
 function startApp(dir, run) {
   const electron = createRequire(path.join(APP, "package.json"))("electron");
   const out = fs.openSync(path.join(dir, "evidence", "app.log"), "a");
-  const env = { ...process.env, DOWNY_USER_DATA: run.data, DOWNY_PORT: String(run.apiPort), DOWNY_FAKE_POWER: path.join(dir, "evidence", "power.log") };
+  const env = { ...process.env, DOWNY_USER_DATA: run.data, DOWNY_PORT: String(run.apiPort), DOWNY_FAKE_POWER: path.join(dir, "evidence", "power.log"), DOWNY_VERIFY_CLOCK: path.join(dir, "clock") };
   delete env.ELECTRON_RUN_AS_NODE;
-  const child = spawn(electron, [".", `--remote-debugging-port=${run.cdpPort}`], { cwd: APP, env, detached: true, stdio: ["ignore", out, out] });
+  const child = spawn(electron, ["--require", path.join(HERE, "clock.cjs"), ".", `--remote-debugging-port=${run.cdpPort}`], { cwd: APP, env, detached: true, stdio: ["ignore", out, out] });
   child.unref();
   return child.pid;
 }
@@ -533,6 +535,21 @@ async function closeApp(run) {
   } finally {
     for (let i = 0; i < 200 && alive(run.pid); i++) await sleep(50);
   }
+}
+
+// Moves the schedule's clock forward to the next HH:MM:00, counted from where it stands now.
+function clock(to) {
+  const run = readRun();
+  const file = path.join(run.dir, "clock");
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(to || "");
+  if (!m) throw new Error("usage: clock <HH:MM>, with HH from 00 to 23");
+  if (!fs.existsSync(file)) throw new Error("the scheduler did not take the clock from clock.cjs");
+  const now = new Date(Date.now() + Number(fs.readFileSync(file, "utf8")));
+  const on = (day) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + day, Number(m[1]), Number(m[2]));
+  const next = on(0) > now ? on(0) : on(1);
+  fs.writeFileSync(file, String(next.getTime() - Date.now()));
+  log(run, `clock ${to}`);
+  return `the schedule's clock shows ${next.toLocaleString()}`;
 }
 
 async function restart() {
@@ -649,6 +666,7 @@ async function cleanup() {
     steps.push(fs.existsSync(p) ? `could NOT delete ${p}` : `deleted ${sub}/`);
   }
   fs.rmSync(path.join(run.dir, "server.port"), { force: true });
+  fs.rmSync(path.join(run.dir, "clock"), { force: true });
   let portFree = true;
   try {
     await get(`http://127.0.0.1:${run.apiPort}/`);
@@ -774,6 +792,7 @@ async function main() {
     case "launch": return launch();
     case "__serve": return serve(argv[1]);
     case "doctor": return doctor();
+    case "clock": return console.log(clock(argv[1]));
     case "cleanup": return cleanup();
     case "restart": return restart();
     case "steps": return steps(...process.argv.slice(3));

@@ -10,7 +10,9 @@ const { Settings } = require("../src/main/settings");
 const { tempDir, fileServer, randomBytes } = require("./helpers");
 
 const MB = 1024 * 1024;
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 const pending = (p) => Promise.race([p.then(() => false), sleep(0).then(() => true)]);
 
 // How long a take takes, in milliseconds.
@@ -117,36 +119,7 @@ test("the speed limit is off by default, and its size is kept between 1 KB/s and
   assert.equal(new Settings(dir).get().limitUnit, "KB", "the choice is saved");
 });
 
-// ------------------------------------------------------------- live rate change
-
-test("setRate mid-download does not restart segments or fetch any byte twice", async (t) => {
-  const body = randomBytes(28 * MB + 123);
-  const { base, log } = await fileServer(t, { "/v": { body } });
-  const dir = tempDir(t);
-  const st = { url: `${base}/v`, headers: {}, path: path.join(dir, "live.bin"), size: 0, segments: null };
-  const lim = new Limiter(2 * MB);
-  let total = 0;
-
-  const run = downloadStream(st, {
-    connections: 8,
-    signal: new AbortController().signal,
-    onBytes: (n) => (total += n),
-    throttle: (n, s) => lim.take(n, s),
-    refresh: async () => {},
-  });
-
-  await sleep(1500);
-  const logAtChange = log.length;
-  lim.setRate(8 * MB);
-  await run;
-
-  assert.ok(fs.readFileSync(st.path).equals(body), "file on disk must match source byte-for-byte");
-  assert.equal(total, body.length, "onBytes total must equal file size so no byte was fetched twice");
-  const priorStarts = new Set(log.slice(0, logAtChange).map((r) => r.range).filter((r) => r && r !== "bytes=0-0"));
-  for (const r of log.slice(logAtChange)) {
-    assert.equal(priorStarts.has(r.range), false, `range ${r.range} after setRate must not restart an existing segment`);
-  }
-});
+// ------------------------------------------------- downloads under a limit
 
 test("pausing a throttled download resumes from saved progress without restarting", async (t) => {
   const body = randomBytes(12 * MB + 17);

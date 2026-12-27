@@ -145,7 +145,7 @@ Proof standards:
 - Drive the real user path: type into `#url` and press Enter, click the row's button. Do not call `window.downy` methods or post to the API to cause what you claim the window does. The API is the real path only for the Chrome extension features, since the extension is a separate program that talks to it.
 - Capture the action and the result: a `shot` before and after, with `actions.log` between them. A final screenshot alone does not show that your action caused it.
 - Check side effects next to what is visible. A finished download needs `files` to show the right sha256 at the right path (for example `Downloads\small.bin`). Resume needs `serverlog` to show Range requests that start past 0. Settings need `data/settings.json` to hold the new value. Read those files before cleanup, since cleanup deletes `data/` and `downloads/`; copy what matters into `evidence/` with `files --save` and `state --save`.
-- The file server stands in for the internet. That is the only mock, and it sits at a real boundary: Downy speaks plain HTTP to it as it would to any host. YouTube and other yt-dlp sites need the real network and are not covered by this server.
+- The file server stands in for the internet. Apart from the schedule's clock (`$V clock`) and `DOWNY_FAKE_POWER`, that is the only mock, and it sits at a real boundary: Downy speaks plain HTTP to it as it would to any host. YouTube and other yt-dlp sites need the real network and are not covered by this server.
 
 ## Cleanup
 
@@ -160,6 +160,7 @@ Run cleanup after every run, failed ones too, so no Electron or file server stay
 ## Gotchas
 
 - `$V restart` quits Downy gracefully and starts it again on the same data folder and ports, so the run, its evidence and the file server stay. Use it to prove that something survives a quit. It fails with "did not quit" when Downy is still alive 10 s after the window closed.
+- `$V clock 21:48` moves the download schedule's clock forward to the next 21:48:00 so a check never waits for a start or stop time. Every launch loads `scripts/clock.cjs` into Downy for this, and nothing in `app/` knows about it. Only the scheduler sees that clock, and it checks every 0.25 s instead of every 15 s. The moved clock survives `$V restart`. To get the real time back, run cleanup and launch again.
 - Every launch sets `DOWNY_FAKE_POWER` to `evidence/power.log`, so the schedule's Sleep and Shut down write a line there instead of acting on the machine.
 - `key` also takes the digits and A or P, for time fields, which ignore inserted text.
 - After a launch, Downy runs `winget upgrade yt-dlp.yt-dlp` once a day when yt-dlp came from winget, and checks GitHub for updates only in an installed build. From source the updater is off.
