@@ -212,7 +212,10 @@ async function click(run, sel, kind, text) {
     const box = await c.evaluate(`(async () => {
       ${SETTLE}
       const text = ${JSON.stringify(text ?? null)};
-      const el = [...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => text === null || e.textContent.trim() === text);
+      const find = () => [...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => text === null || e.textContent.trim() === text);
+      // The step before may have only just caused it, so it gets a second to appear.
+      for (let i = 0; i < 50 && !find()?.getClientRects().length; i++) await new Promise((r) => setTimeout(r, 20));
+      const el = find();
       if (!el) return null;
       el.scrollIntoView({ block: "center", inline: "center" });
       await settle(el);
