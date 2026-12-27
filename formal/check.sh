@@ -3,6 +3,7 @@
 #
 #   bash formal/check.sh                       runs every config in formal/
 #   bash formal/check.sh faithful-max1.cfg     runs one config and prints all TLC says
+#   bash formal/check.sh 'bug-*.cfg'           runs the configs that match
 #
 # A faithful-*.cfg passes when TLC finds no error. A bug-*.cfg puts one past or
 # likely mistake back into the model, and it passes only when TLC reports the
@@ -44,8 +45,13 @@ trap 'rm -rf "$meta"' EXIT
 # TLC keeps its state files in $meta, not in formal/. Without the FPSet flag TLC
 # 2.19 picked MSBDiskFPSet on Java 25, and then its report at the end of a run
 # without errors threw "Division by zero". OffHeapDiskFPSet does not.
+# TLC also unpacks its standard modules into the temp folder and deletes them at the end.
+# Two runs that share the folder at the same time break each other, so each gets its own.
 tlc() {
-  java -XX:+UseParallelGC -XX:MaxDirectMemorySize=512m \
+  local tmp="$meta/tmp"
+  mkdir -p "$tmp"
+  if command -v cygpath >/dev/null 2>&1; then tmp="$(cygpath -m "$tmp")"; fi
+  java -Djava.io.tmpdir="$tmp" -XX:+UseParallelGC -XX:MaxDirectMemorySize=512m \
     -Dtlc2.tool.fp.FPSet.impl=tlc2.tool.fp.OffHeapDiskFPSet \
     -cp "$JAR" tlc2.TLC -workers "$2" -metadir "$meta/$(basename "$1" .cfg)" \
     -config "$1" JobLifecycle.tla
@@ -84,13 +90,29 @@ check() {
   esac
 }
 
-if [ $# -gt 0 ]; then
-  check "$(basename "$1")" full
+[ $# -gt 0 ] || set -- 'faithful-*.cfg' 'bug-*.cfg'
+cfgs=()
+for arg in "$@"; do
+  # Unquoted on purpose, so a pattern such as bug-*.cfg picks the configs in this folder.
+  for cfg in ${arg##*/}; do
+    if [ ! -f "$cfg" ]; then
+      echo "FAIL  formal/ has no config $cfg" >&2
+      exit 1
+    fi
+    cfgs+=("$cfg")
+  done
+done
+if [ "${#cfgs[@]}" -eq 0 ]; then
+  echo "FAIL  no config to run" >&2
+  exit 1
+fi
+if [ "${#cfgs[@]}" -eq 1 ]; then
+  check "${cfgs[0]}" full
   exit
 fi
 
 failed=0
-for cfg in faithful-*.cfg bug-*.cfg; do
+for cfg in "${cfgs[@]}"; do
   check "$cfg" || failed=1
 done
 exit "$failed"

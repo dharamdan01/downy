@@ -52,9 +52,20 @@ jobs:
           bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
           ./actionlint -color
 
+      - name: Check that the model job runs every faithful config
+        run: |
+          for cfg in formal/faithful-*.cfg; do
+            grep -q "configs:.*$(basename "$cfg")" .github/workflows/check.yml || { echo "::error::$cfg is not in the model job's matrix"; exit 1; }
+          done
+
   model:
     # TLC checks the TLA+ model of the download queue in formal/ and replays the bugs it guards against.
+    # The two large configs get a runner each, since one after the other they are the slowest part of this workflow.
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        configs: [faithful-max1.cfg, faithful-max2.cfg, "bug-*.cfg"]
     steps:
       - uses: actions/checkout@v5
 
@@ -69,4 +80,6 @@ jobs:
           key: tla2tools-${{ hashFiles('formal/check.sh') }}
 
       - name: Model-check the download queue
-        run: bash formal/check.sh
+        env:
+          CONFIGS: ${{ matrix.configs }}
+        run: bash formal/check.sh "$CONFIGS"
