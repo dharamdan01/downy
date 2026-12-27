@@ -2595,6 +2595,11 @@ function wire() {
     else if (isYoutube(url)) getFormats(url);
     else addFile(url);
   });
+  // Pressing a button would move the focus to it, which shows or hides the hint. In the composer at
+  // the bottom that moves the button away before the mouse is let go, and the click is lost.
+  $("composer").addEventListener("mousedown", (e) => {
+    if (e.target.closest("button")) e.preventDefault();
+  });
   $("scheduleBtn").onclick = () => {
     state.scheduleMode = !state.scheduleMode;
     $("scheduleBtn").setAttribute("aria-pressed", String(state.scheduleMode));
