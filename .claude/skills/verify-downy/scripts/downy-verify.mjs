@@ -109,9 +109,13 @@ function get(url, { headers = {}, method = "GET", body } = {}) {
 
 // ------------------------------------------------------------------ CDP
 
-async function target(run, kind = "main") {
+async function openPages(run) {
   const res = await get(`http://127.0.0.1:${run.cdpPort}/json/list`);
-  const pages = JSON.parse(res.body).filter((t) => t.type === "page");
+  return JSON.parse(res.body).filter((t) => t.type === "page");
+}
+
+async function target(run, kind = "main") {
+  const pages = await openPages(run);
   const want = `/renderer/${kind === "main" ? "index" : kind}.html`;
   const t = pages.find((p) => p.url.endsWith(want));
   if (!t) throw new Error(`no ${kind} window. Open pages: ${pages.map((p) => p.url).join(", ") || "none"}`);
@@ -127,8 +131,19 @@ async function cdp(run, kind = "main") {
   });
   let id = 0;
   const waiting = new Map();
+  let crashed = false;
+  const failAll = (why) => {
+    for (const w of waiting.values()) w.reject(new Error(why));
+    waiting.clear();
+  };
   ws.onmessage = (m) => {
     const msg = JSON.parse(m.data);
+    // The socket of a window that crashed stays open and never answers.
+    if (msg.method === "Inspector.targetCrashed") {
+      crashed = true;
+      failAll("the window crashed");
+      return;
+    }
     const w = waiting.get(msg.id);
     if (!w) return;
     waiting.delete(msg.id);
@@ -137,12 +152,10 @@ async function cdp(run, kind = "main") {
   };
   // A window that closes (quitting, or the confirm window after Enter) drops the socket.
   // Calls still waiting fail instead of hanging, which would let Node exit silently.
-  ws.onclose = () => {
-    for (const w of waiting.values()) w.reject(new Error("the window closed (DevTools socket dropped)"));
-    waiting.clear();
-  };
+  ws.onclose = () => failAll("the window closed (DevTools socket dropped)");
   const send = (method, params = {}) => new Promise((resolve, reject) => {
-    if (ws.readyState !== WebSocket.OPEN) return reject(new Error("the window closed (DevTools socket dropped)"));
+    if (crashed) return reject(new Error("the window crashed"));
+    if (ws.readyState !== WebSocket.OPEN) return reject(new Error("the window had already closed, so it did not get this"));
     const n = ++id;
     waiting.set(n, { resolve, reject });
     ws.send(JSON.stringify({ id: n, method, params }));
@@ -152,7 +165,8 @@ async function cdp(run, kind = "main") {
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
     return r.result.value;
   };
-  return { send, evaluate, close: () => ws.close(), closed: () => ws.readyState !== WebSocket.OPEN };
+  await send("Inspector.enable"); // reports a crash
+  return { id: t.id, send, evaluate, close: () => ws.close(), closed: () => crashed || ws.readyState !== WebSocket.OPEN };
 }
 
 // steps keeps one open connection per window here, so only the first step on a window connects.
@@ -161,7 +175,9 @@ let open = null;
 async function withPage(run, kind, fn) {
   if (open) {
     let c = open.get(kind);
-    if (!c || c.closed()) {
+    // Asking for the open windows also gives the socket of a closed one the time to report it.
+    if (!c || !(await openPages(run)).some((p) => p.id === c.id) || c.closed()) {
+      c?.close();
       c = await cdp(run, kind);
       open.set(kind, c);
     }
@@ -175,18 +191,25 @@ async function withPage(run, kind, fn) {
   }
 }
 
-// Page code that resolves once el has stopped moving, such as in a window that still opens or grows.
+// Page code that scrolls to the element that find gives and resolves with it once it has stopped
+// moving, such as in a window that still opens or grows. Downy may put a new element in its place
+// meanwhile, as when a queued download starts, so it looks again each time.
 // It gives up after 1.5 s, since something may move for good, and the check of what lies there decides.
-const SETTLE = `const settle = async (el) => {
-  const place = () => JSON.stringify(el.getBoundingClientRect());
-  const moving = () => document.getAnimations().some((a) => a.playState === "running" && a.effect?.getComputedTiming().endTime !== Infinity && a.effect.target?.contains(el));
-  let last = place();
-  for (let same = 0, i = 0; same < 4 && i < 75; i++) {
-    await new Promise((r) => setTimeout(r, 20));
-    const now = place();
-    same = now === last && !moving() ? same + 1 : 0;
-    last = now;
+const SETTLE = `const settle = async (find) => {
+  const moving = (el) => document.getAnimations().some((a) => a.playState === "running" && a.effect?.getComputedTiming().endTime !== Infinity && a.effect.target?.contains(el));
+  let el = null;
+  let last = "";
+  for (let same = 0, gone = 0, i = 0; same < 4 && gone < 10 && i < 75; i++) {
+    if (i) await new Promise((r) => setTimeout(r, 20));
+    const now = find();
+    if (now && now !== el) now.scrollIntoView({ block: "center", inline: "center" });
+    const place = now ? JSON.stringify(now.getBoundingClientRect()) : "";
+    same = now && now === el && place === last && !moving(now) ? same + 1 : 0;
+    gone = now ? 0 : gone + 1;
+    el = now;
+    last = place;
   }
+  return el;
 };
 `;
 
@@ -195,9 +218,9 @@ const SETTLE = `const settle = async (el) => {
 async function hover(c, sel, find, box) {
   await c.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
   const over = await c.evaluate(`(async () => {
-    const el = ${find};
-    if (!el) return "nothing, it is gone";
     const covered = () => {
+      const el = ${find};
+      if (!el) return "nothing, it is gone";
       const hit = document.elementFromPoint(${box.x}, ${box.y});
       return hit && (el.contains(hit) || hit.closest("label")?.control === el) ? "" : hit ? hit.tagName.toLowerCase() + (hit.id ? "#" + hit.id : "") : "nothing";
     };
@@ -207,45 +230,89 @@ async function hover(c, sel, find, box) {
   if (over) throw new Error(`${sel} is covered by ${over}`);
 }
 
-// A click or key that closes the confirm window or the countdown can drop the socket before the
-// answer arrives. The window got the input, so that is success, as long as Downy itself lives on.
-async function mayClose(run, kind, fn) {
-  try {
-    await fn();
-  } catch (e) {
-    if (kind === "main" || !/socket dropped/.test(e.message)) throw e;
-    await sleep(300); // a crash takes the process down a moment after its windows
-    const ok = alive(run.pid) && await withPage(run, "main", (c) => c.evaluate("downy.state().then((r) => r.ok)")).catch(() => false);
-    if (!ok) throw new Error("Downy stopped answering after this");
+// Measures the element with measure and moves the mouse onto it. When something else lies there, the
+// element may have moved since, as the link box does when its hint shows, so it measures again.
+async function aim(c, sel, find, measure) {
+  for (let tries = 3; ; tries--) {
+    const box = await measure();
+    try {
+      await hover(c, sel, find, box);
+      return box;
+    } catch (e) {
+      if (tries === 1 || !/ is covered by /.test(e.message)) throw e;
+    }
   }
+}
+
+// What closes the confirm window or the countdown when it is clicked, and the keys that do.
+const CLOSERS = "#go, #schedule, #cancel, #close, #gClose, .rm";
+const CLOSING_KEYS = ["Enter", "Escape"];
+
+// Runs fn, an input that may close the confirm window or the countdown. The socket can drop before
+// the answer arrives. The window got the input, so that is success, as long as Downy itself lives on.
+// It returns once the window is gone or clearly stays, so the next command can't meet the old one.
+async function mayClose(run, c, fn) {
+  // Both windows disable their button while Downy works on the answer.
+  const busy = () => c.evaluate('!!document.querySelector("#go:disabled, #cancel:disabled")');
+  const wasBusy = await busy();
+  await fn().catch((e) => {
+    if (!/socket dropped/.test(e.message)) throw e;
+  });
+  const start = Date.now();
+  while ((await openPages(run).catch(() => [])).some((p) => p.id === c.id)) {
+    // Asked even when it can't change the wait, since it also fails when the window crashed.
+    const isBusy = await busy().catch((e) => {
+      if (/crashed/.test(e.message)) throw e;
+      return true; // it is closing
+    });
+    if (Date.now() - start > (isBusy && !wasBusy ? 10000 : 500)) return;
+    await sleep(20);
+  }
+  await sleep(300); // a crash takes the process down a moment after its windows
+  const ok = alive(run.pid) && await withPage(run, "main", (m) => m.evaluate("downy.state().then((r) => r.ok)")).catch(() => false);
+  if (!ok) throw new Error("Downy stopped answering after this");
+}
+
+// After any other input the confirm window and the countdown must stay. Downy closes a window a moment
+// after the input was answered, so this looks again after 150 ms.
+async function mustStay(run, c) {
+  await sleep(150);
+  if (!(await openPages(run)).some((p) => p.id === c.id)) throw new Error("the window closed after this");
+  await c.evaluate("1"); // fails when the window crashed
 }
 
 // Clicks the centre of the element with real mouse events, like a user.
 // With text, the element is the first match of sel whose trimmed text equals it, for buttons
 // that have no id or aria-label, such as "Clear from list".
 async function click(run, sel, kind, text) {
+  const want = JSON.stringify(text ?? null);
+  const find = `[...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => ${want} === null || e.textContent.trim() === ${want})`;
   await withPage(run, kind, async (c) => {
-    const box = await c.evaluate(`(async () => {
-      ${SETTLE}
-      const text = ${JSON.stringify(text ?? null)};
-      const find = () => [...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => text === null || e.textContent.trim() === text);
-      // The step before may have only just caused it, so it gets a second to appear.
-      for (let i = 0; i < 50 && !find()?.getClientRects().length; i++) await new Promise((r) => setTimeout(r, 20));
-      const el = find();
-      if (!el) return null;
-      el.scrollIntoView({ block: "center", inline: "center" });
-      await settle(el);
-      const r = el.getBoundingClientRect();
-      const hidden = r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden";
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden, disabled: !!el.disabled };
-    })()`);
-    if (!box) throw new Error(`nothing matches ${sel}${text ? ` with text "${text}"` : ""}`);
-    if (box.hidden) throw new Error(`${sel} is not visible`);
-    if (box.disabled) throw new Error(`${sel} is disabled`);
-    await hover(c, sel, `[...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => ${JSON.stringify(text ?? null)} === null || e.textContent.trim() === ${JSON.stringify(text ?? null)})`, box);
+    const box = await aim(c, sel, find, async () => {
+      const box = await c.evaluate(`(async () => {
+        ${SETTLE}
+        const find = () => ${find};
+        // The step before may have only just caused it, so it gets a second to appear.
+        for (let i = 0; i < 50 && !find()?.getClientRects().length; i++) await new Promise((r) => setTimeout(r, 20));
+        const el = await settle(find);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        const hidden = r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden";
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden, disabled: !!el.disabled, closer: !!el.closest(${JSON.stringify(CLOSERS)}) };
+      })()`);
+      if (!box) throw new Error(`nothing matches ${sel}${text ? ` with text "${text}"` : ""}`);
+      if (box.hidden) throw new Error(`${sel} is not visible`);
+      if (box.disabled) throw new Error(`${sel} is disabled`);
+      return box;
+    });
     const at = { x: box.x, y: box.y, button: "left", clickCount: 1 };
     await c.send("Input.dispatchMouseEvent", { type: "mousePressed", ...at });
-    await mayClose(run, kind, () => c.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at }));
+    const release = () => c.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at });
+    if (kind !== "main" && box.closer) await mayClose(run, c, release);
+    else {
+      await release();
+      if (kind !== "main") await mustStay(run, c);
+    }
   });
 }
 
@@ -255,18 +322,18 @@ async function click(run, sel, kind, text) {
 async function drag(run, sel, kind, { dx, dy = 0, steps = 12, mid } = {}) {
   let file = null;
   await withPage(run, kind, async (c) => {
-    const box = await c.evaluate(`(async () => {
-      ${SETTLE}
-      const el = document.querySelector(${JSON.stringify(sel)});
-      if (!el) return null;
-      el.scrollIntoView({ block: "center", inline: "center" });
-      await settle(el);
-      const r = el.getBoundingClientRect();
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden: r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden" };
-    })()`);
-    if (!box) throw new Error(`nothing matches ${sel}`);
-    if (box.hidden) throw new Error(`${sel} is not visible`);
-    await hover(c, sel, `document.querySelector(${JSON.stringify(sel)})`, box);
+    const box = await aim(c, sel, `document.querySelector(${JSON.stringify(sel)})`, async () => {
+      const box = await c.evaluate(`(async () => {
+        ${SETTLE}
+        const el = await settle(() => document.querySelector(${JSON.stringify(sel)}));
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2, hidden: r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === "hidden" };
+      })()`);
+      if (!box) throw new Error(`nothing matches ${sel}`);
+      if (box.hidden) throw new Error(`${sel} is not visible`);
+      return box;
+    });
     const pause = () => new Promise((r) => setTimeout(r, 16));
     await c.send("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", buttons: 1, clickCount: 1 });
     let at = { x: box.x, y: box.y };
@@ -284,6 +351,7 @@ async function drag(run, sel, kind, { dx, dy = 0, steps = 12, mid } = {}) {
       fs.writeFileSync(file, Buffer.from(r.data, "base64"));
     }
     await c.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at, button: "left", buttons: 0, clickCount: 1 });
+    if (kind !== "main") await mustStay(run, c);
   });
   return file;
 }
@@ -315,11 +383,16 @@ async function key(run, name, kind) {
   const k = KEYS[last] || (/^[a-z]$/i.test(last) && { key: last.toLowerCase(), code: `Key${last.toUpperCase()}`, windowsVirtualKeyCode: last.toUpperCase().charCodeAt(0) });
   if (!k || !parts.every((m) => MODIFIERS[m])) throw new Error(`unknown key ${name}. Known: ${Object.keys(KEYS).join(", ")} or a letter, after ${Object.keys(MODIFIERS).join("+, ")}+`);
   const modifiers = parts.reduce((n, m) => n | MODIFIERS[m], 0);
+  const closes = kind !== "main" && CLOSING_KEYS.includes(last);
   await withPage(run, kind, async (c) => {
-    await mayClose(run, kind, async () => {
+    const press = async () => {
       await c.send("Input.dispatchKeyEvent", { type: "keyDown", ...k, modifiers });
+      if (closes && c.closed()) return; // the key closed it on the way down, and mayClose finds a crash
       await c.send("Input.dispatchKeyEvent", { type: "keyUp", key: k.key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode, modifiers });
-    });
+    };
+    if (closes) return mayClose(run, c, press);
+    await press();
+    if (kind !== "main") await mustStay(run, c);
   });
 }
 
@@ -854,6 +927,7 @@ async function main() {
             return console.log(JSON.stringify(v, null, 2));
           }
         } catch (e) {
+          if (/the window crashed/.test(e.message)) throw e; // it never comes back
           v = e.message;
         }
         await sleep(50);
