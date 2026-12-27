@@ -6,7 +6,7 @@
 //   node downy-verify.mjs launch [--fresh] [--history file.json]   start Downy + the local file server, wait until usable
 //                                              --history starts Downy with that file as its downloads.json
 //   node downy-verify.mjs doctor               read-only health check of the current run
-//   node downy-verify.mjs clock <HH:MM|real>   move the download schedule's clock to the next HH:MM, or back to the real time
+//   node downy-verify.mjs clock <HH:MM>        move the download schedule's clock forward to the next HH:MM
 //   node downy-verify.mjs click <css> [--text "Button text"] [--target prompt]
 //   node downy-verify.mjs type <css> <text> [--replace] [--target prompt]   --replace presses Ctrl+A first
 //   node downy-verify.mjs key <Enter|Escape|Tab|ArrowLeft|...|Shift+ArrowRight|Ctrl+F> [--target prompt]
@@ -478,20 +478,13 @@ async function closeApp(run) {
 function clock(to) {
   const run = readRun();
   const file = path.join(run.dir, "clock");
-  if (to === "real") {
-    fs.rmSync(file, { force: true });
-    log(run, "clock real");
-    return "the schedule's clock shows the real time";
-  }
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(to || "");
-  if (!m) throw new Error("usage: clock <HH:MM|real>, with HH from 00 to 23");
-  const now = Date.now() + (fs.existsSync(file) ? Number(fs.readFileSync(file, "utf8")) : 0);
-  const next = new Date(now);
-  next.setHours(Number(m[1]), Number(m[2]), 0, 0);
-  if (next.getTime() <= now) next.setDate(next.getDate() + 1);
-  // Renamed into place, so Downy never reads a half-written file.
-  fs.writeFileSync(`${file}.tmp`, String(next.getTime() - Date.now()));
-  fs.renameSync(`${file}.tmp`, file);
+  if (!m) throw new Error("usage: clock <HH:MM>, with HH from 00 to 23");
+  if (!fs.existsSync(file)) throw new Error("the scheduler did not take the clock from clock.cjs");
+  const now = new Date(Date.now() + Number(fs.readFileSync(file, "utf8")));
+  const on = (day) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + day, Number(m[1]), Number(m[2]));
+  const next = on(0) > now ? on(0) : on(1);
+  fs.writeFileSync(file, String(next.getTime() - Date.now()));
   log(run, `clock ${to}`);
   return `the schedule's clock shows ${next.toLocaleString()}`;
 }
