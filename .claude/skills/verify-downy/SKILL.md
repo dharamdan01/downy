@@ -143,6 +143,7 @@ Run cleanup after every run, failed ones too, so no Electron or file server stay
 ## Gotchas
 
 - `$V restart` quits Downy gracefully and starts it again on the same data folder and ports, so the run, its evidence and the file server stay. Use it to prove that something survives a quit. It fails with "did not quit" when Downy is still alive 10 s after the window closed.
+- `$V clock 21:48` moves the download schedule's clock forward to the next 21:48:00 and makes the scheduler check at once, so a check never waits for a start or stop time. `scripts/clock.cjs` does it from outside the app. Only the scheduler sees that clock. `$V clock real` turns it off.
 - Every launch sets `DOWNY_FAKE_POWER` to `evidence/power.log`, so the schedule's Sleep and Shut down write a line there instead of acting on the machine.
 - `key` also takes the digits and A or P, for time fields, which ignore inserted text.
 - After a launch, Downy runs `winget upgrade yt-dlp.yt-dlp` once a day when yt-dlp came from winget, and checks GitHub for updates only in an installed build. From source the updater is off.

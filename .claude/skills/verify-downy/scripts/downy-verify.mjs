@@ -17,6 +17,7 @@
 //   node downy-verify.mjs files [--save name]  files in downloads/ with sha256, checked against served.json
 //   node downy-verify.mjs api <GET|POST> api/<name> [json]   call the local API like the Chrome extension does
 //   node downy-verify.mjs serverlog [file-name]   requests the file server got, one per line
+//   node downy-verify.mjs clock <HH:MM|real>   move the download schedule's clock to the next HH:MM, or back to the real time
 //   node downy-verify.mjs restart              quit Downy and start it again on the same data folder and ports
 //   node downy-verify.mjs cleanup              quit Downy and the file server, delete data/ and downloads/
 //
@@ -448,12 +449,13 @@ async function launch() {
 }
 
 // Sleep and shut down from the download schedule only write a line to evidence/power.log.
+// clock.cjs lets the clock command move the schedule's clock, which it reads from the file clock.
 function startApp(dir, run) {
   const electron = createRequire(path.join(APP, "package.json"))("electron");
   const out = fs.openSync(path.join(dir, "evidence", "app.log"), "a");
-  const env = { ...process.env, DOWNY_USER_DATA: run.data, DOWNY_PORT: String(run.apiPort), DOWNY_FAKE_POWER: path.join(dir, "evidence", "power.log") };
+  const env = { ...process.env, DOWNY_USER_DATA: run.data, DOWNY_PORT: String(run.apiPort), DOWNY_FAKE_POWER: path.join(dir, "evidence", "power.log"), DOWNY_VERIFY_CLOCK: path.join(dir, "clock") };
   delete env.ELECTRON_RUN_AS_NODE;
-  const child = spawn(electron, [".", `--remote-debugging-port=${run.cdpPort}`], { cwd: APP, env, detached: true, stdio: ["ignore", out, out] });
+  const child = spawn(electron, ["--require", path.join(HERE, "clock.cjs"), ".", `--remote-debugging-port=${run.cdpPort}`], { cwd: APP, env, detached: true, stdio: ["ignore", out, out] });
   child.unref();
   return child.pid;
 }
@@ -470,6 +472,28 @@ async function closeApp(run) {
   } finally {
     for (let i = 0; i < 40 && alive(run.pid); i++) await sleep(250);
   }
+}
+
+// Moves the schedule's clock forward to the next HH:MM:00, counted from where it stands now.
+function clock(to) {
+  const run = readRun();
+  const file = path.join(run.dir, "clock");
+  if (to === "real") {
+    fs.rmSync(file, { force: true });
+    log(run, "clock real");
+    return "the schedule's clock shows the real time";
+  }
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(to || "");
+  if (!m) throw new Error("usage: clock <HH:MM|real>, with HH from 00 to 23");
+  const now = Date.now() + (fs.existsSync(file) ? Number(fs.readFileSync(file, "utf8")) : 0);
+  const next = new Date(now);
+  next.setHours(Number(m[1]), Number(m[2]), 0, 0);
+  if (next.getTime() <= now) next.setDate(next.getDate() + 1);
+  // Renamed into place, so Downy never reads a half-written file.
+  fs.writeFileSync(`${file}.tmp`, String(next.getTime() - Date.now()));
+  fs.renameSync(`${file}.tmp`, file);
+  log(run, `clock ${to}`);
+  return `the schedule's clock shows ${next.toLocaleString()}`;
 }
 
 async function restart() {
@@ -586,6 +610,7 @@ async function cleanup() {
     steps.push(fs.existsSync(p) ? `could NOT delete ${p}` : `deleted ${sub}/`);
   }
   fs.rmSync(path.join(run.dir, "server.port"), { force: true });
+  fs.rmSync(path.join(run.dir, "clock"), { force: true });
   let portFree = true;
   try {
     await get(`http://127.0.0.1:${run.apiPort}/`);
@@ -659,6 +684,7 @@ async function main() {
     case "doctor": return doctor();
     case "cleanup": return cleanup();
     case "restart": return restart();
+    case "clock": return console.log(clock(argv[1]));
     case "click": {
       const run = readRun();
       const text = flag("--text");
