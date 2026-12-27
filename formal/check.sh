@@ -90,11 +90,21 @@ check() {
   esac
 }
 
-cfgs=(faithful-*.cfg bug-*.cfg)
-if [ $# -gt 0 ]; then
+[ $# -gt 0 ] || set -- 'faithful-*.cfg' 'bug-*.cfg'
+cfgs=()
+for arg in "$@"; do
   # Unquoted on purpose, so a pattern such as bug-*.cfg picks the configs in this folder.
-  # shellcheck disable=SC2207
-  cfgs=($(basename "$1"))
+  for cfg in ${arg##*/}; do
+    if [ ! -f "$cfg" ]; then
+      echo "FAIL  formal/ has no config $cfg" >&2
+      exit 1
+    fi
+    cfgs+=("$cfg")
+  done
+done
+if [ "${#cfgs[@]}" -eq 0 ]; then
+  echo "FAIL  no config to run" >&2
+  exit 1
 fi
 if [ "${#cfgs[@]}" -eq 1 ]; then
   check "${cfgs[0]}" full
